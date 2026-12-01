@@ -1,5 +1,10 @@
 streamlit>=1.38
-databricks-sdk
+databricks-sdk>=0.72.0
 databricks-sql-connector
 pandas
 tabulate
+pyarrow
+openpyxl
+xlrd
+psycopg2-binary
+pymysql
