@@ -13,7 +13,10 @@ Unity Catalog permissions apply throughout); falls back to the app service
 principal when running locally.
 """
 
+import io
 import os
+import re
+import uuid
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -27,6 +30,10 @@ st.set_page_config(page_title="UC Gap Analysis", page_icon="🔍", layout="wide"
 cfg = Config()
 HOST = cfg.host or os.getenv("DATABRICKS_HOST", "")
 HOSTNAME = HOST.replace("https://", "").replace("http://", "")
+
+# Volume where uploaded files and external-DB snapshots are staged as Parquet.
+# Staging users need WRITE VOLUME here plus USE CATALOG/SCHEMA on gap_demo.staging.
+STAGING_VOLUME = "gap_demo.staging.uploads"
 
 TIMESTAMP_TYPES = {"timestamp", "timestamp_ntz", "timestamp_ltz", "date"}
 NUMERIC_PREFIXES = ("int", "bigint", "smallint", "tinyint", "float", "double", "decimal", "long", "short")
@@ -150,13 +157,198 @@ def _f(v):
 
 
 # --------------------------------------------------------------------------
+# Staging: uploaded files + external database snapshots -> volume Parquet
+# --------------------------------------------------------------------------
+
+DB_TYPES = {
+    "Amazon Redshift": {"dbtype": "redshift", "port": "5439"},
+    "PostgreSQL": {"dbtype": "postgres", "port": "5432"},
+    "MySQL": {"dbtype": "mysql", "port": "3306"},
+    "Databricks SQL warehouse": {"dbtype": "databricks"},
+}
+MAX_STAGED_ROWS = 2_000_000
+
+_TYPE_ALIASES = {
+    "long": "long", "bigint": "long", "int": "int", "integer": "int",
+    "smallint": "smallint", "short": "smallint", "tinyint": "tinyint",
+    "double": "double", "float": "float", "real": "float",
+    "string": "string", "varchar": "string", "char": "string", "text": "string",
+    "boolean": "boolean", "bool": "boolean",
+    "date": "date", "timestamp": "timestamp", "decimal": "decimal", "numeric": "decimal",
+}
+
+
+def _norm_type(t):
+    """Canonicalize type names (long vs bigint, varchar vs string, ...) for drift checks."""
+    return _TYPE_ALIASES.get((t or "").strip().lower(), (t or "").strip().lower())
+
+
+def empty_bt():
+    return {"lineage": [], "notebooks": [], "procedures": [], "errors": []}
+
+
+def side_ref(side):
+    """SQL reference for one side of the comparison (UC table or staged Parquet)."""
+    if side.get("kind") == "uc":
+        return q(side["fqn"])
+    return side["sql_ref"]
+
+
+def pd_cols(df):
+    """[(column, sql-ish type)] from a pandas DataFrame."""
+    out = []
+    for c, d in df.dtypes.items():
+        s = str(d)
+        if s.startswith("datetime64"):
+            t = "timestamp"
+        elif s in ("int64", "Int64", "uint64", "int32", "Int32", "uint32", "int16", "uint16", "int8", "uint8"):
+            t = "bigint" if "64" in s else "int"
+        elif s in ("float64", "float32", "Float64", "Float32"):
+            t = "double"
+        elif s in ("bool", "boolean"):
+            t = "boolean"
+        else:
+            t = "string"
+        out.append((str(c).replace("`", ""), t))
+    return out
+
+
+def _safe_name(s):
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", (s or "").strip()) or "dataset"
+
+
+def stage_dataframe(df, name):
+    """Land a pandas DataFrame as Parquet in the staging volume; return a side descriptor."""
+    if df is None or len(df) == 0:
+        raise ValueError("Nothing to stage — the file or table is empty.")
+    label = _safe_name(name)
+    ukey = _safe_name(user_key() or "local")
+    path = f"/Volumes/{STAGING_VOLUME}/{ukey}/{label}-{uuid.uuid4().hex[:8]}.parquet"
+    buf = io.BytesIO()
+    df.to_parquet(buf, index=False)
+    buf.seek(0)
+    get_ws().files.upload(file_path=path, contents=buf, overwrite=True)
+    cols = pd_cols(df)
+    quoted = ", ".join(f"`{c}`" for c, _ in cols)
+    sql_ref = f"(SELECT {quoted} FROM read_files('{path}', format => 'parquet')) AS _staged"
+    return {"kind": "staged", "label": label, "sql_ref": sql_ref, "cols": cols, "path": path, "n_rows": int(len(df))}
+
+
+def read_uploaded_file(up):
+    """pandas DataFrame from a Streamlit UploadedFile (csv / tsv / txt / xlsx / xls / json / parquet)."""
+    suffix = (up.name or "").rsplit(".", 1)[-1].lower()
+    if suffix in ("xlsx", "xls"):
+        return pd.read_excel(up)
+    if suffix == "json":
+        return pd.read_json(up)
+    if suffix == "parquet":
+        return pd.read_parquet(up)
+    if suffix == "tsv":
+        return pd.read_csv(up, sep="\t")
+    if suffix == "txt":
+        return pd.read_csv(up, sep=None, engine="python")
+    return pd.read_csv(up)
+
+
+def _db_connect(dbcfg):
+    if dbcfg["dbtype"] in ("redshift", "postgres"):
+        import psycopg2
+        return psycopg2.connect(
+            host=dbcfg["host"], port=int(dbcfg["port"] or 5439), dbname=dbcfg["database"],
+            user=dbcfg["user"], password=dbcfg["password"],
+            connect_timeout=10, sslmode="prefer",
+        )
+    if dbcfg["dbtype"] == "mysql":
+        import pymysql
+        return pymysql.connect(
+            host=dbcfg["host"], port=int(dbcfg["port"] or 3306),
+            user=dbcfg["user"], password=dbcfg["password"], database=dbcfg["database"],
+            connect_timeout=10,
+        )
+    raise ValueError(f"Unsupported database type: {dbcfg['dbtype']}")
+
+
+def quote_db_ident(dbcfg, schema, table):
+    if dbcfg["dbtype"] == "mysql":
+        return f"`{schema}`.`{table}`"
+    return f'"{schema}"."{table}"'
+
+
+def list_db_tables(dbcfg):
+    """Connect, verify, and list user tables as [(schema, table)]."""
+    if dbcfg["dbtype"] == "databricks":
+        conn = dbsql.connect(
+            server_hostname=dbcfg["host"].replace("https://", "").replace("http://", ""),
+            http_path=dbcfg["http_path"],
+            access_token=dbcfg["token"],
+        )
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchall_arrow()
+        finally:
+            conn.close()
+        return []
+    conn = _db_connect(dbcfg)
+    try:
+        excluded = "'pg_catalog', 'information_schema'" if dbcfg["dbtype"] in ("redshift", "postgres") \
+            else "'mysql', 'information_schema', 'performance_schema', 'sys'"
+        sql = (
+            "SELECT table_schema, table_name FROM information_schema.tables "
+            "WHERE table_type = 'BASE TABLE' AND table_schema NOT IN (" + excluded + ") "
+            "ORDER BY table_schema, table_name"
+        )
+        df = pd.read_sql(sql, conn)
+        return [(str(r[0]), str(r[1])) for r in df.itertuples(index=False)]
+    finally:
+        conn.close()
+
+
+def fetch_db_table(dbcfg, ident):
+    """Fetch an external table into pandas (with a row-count guard)."""
+    if dbcfg["dbtype"] == "databricks":
+        conn = dbsql.connect(
+            server_hostname=dbcfg["host"].replace("https://", "").replace("http://", ""),
+            http_path=dbcfg["http_path"],
+            access_token=dbcfg["token"],
+        )
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT COUNT(*) AS n FROM {ident}")
+                n = int(cur.fetchall_arrow().to_pandas()["n"][0])
+                if n > MAX_STAGED_ROWS:
+                    raise ValueError(f"{n:,} rows is too large to stage (limit {MAX_STAGED_ROWS:,}).")
+                cur.execute(f"SELECT * FROM {ident}")
+                return cur.fetchall_arrow().to_pandas()
+        finally:
+            conn.close()
+    conn = _db_connect(dbcfg)
+    try:
+        n = int(pd.read_sql(f"SELECT COUNT(*) AS n FROM {ident}", conn)["n"].iloc[0])
+        if n > MAX_STAGED_ROWS:
+            raise ValueError(f"{n:,} rows is too large to stage (limit {MAX_STAGED_ROWS:,}).")
+        return pd.read_sql(f"SELECT * FROM {ident}", conn)
+    finally:
+        conn.close()
+
+
+# --------------------------------------------------------------------------
 # Table metadata + backtrace of source notebooks / procedures
 # --------------------------------------------------------------------------
 
 
+def _type_str(tn):
+    """type_name may arrive as a ColumnTypeName enum or a plain string."""
+    if tn is None:
+        return ""
+    if hasattr(tn, "value"):
+        return str(tn.value).lower()
+    return str(tn).lower()
+
+
 def table_columns(fqn):
     ti = get_ws().tables.get(full_name=fqn)
-    return [(c.name, (c.type_name or "").lower()) for c in (ti.columns or [])]
+    return [(c.name, _type_str(c.type_name)) for c in (ti.columns or [])]
 
 
 def backtrace(fqn, warehouse_id):
@@ -298,35 +490,35 @@ def derive_tests(src_cols, tgt_cols, src_bt, tgt_bt):
 # --------------------------------------------------------------------------
 
 
-def execute_test(test, src_fqn, tgt_fqn, src_cols, tgt_cols, warehouse_id, src_bt, tgt_bt):
+def execute_test(test, src, tgt, src_cols, tgt_cols, warehouse_id, src_bt, tgt_bt):
     kind = test["kind"]
     cols = test.get("cols", [])
     res = {"name": test["name"], "category": test["category"], "verdict": "INFO", "detail": None, "notes": ""}
 
     if kind == "schema":
-        src, tgt = dict(src_cols), dict(tgt_cols)
+        srcm, tgtm = dict(src_cols), dict(tgt_cols)
         rows = []
-        for n in sorted(set(src) | set(tgt)):
-            if n in src and n not in tgt:
-                rows.append({"column": n, "source_type": src[n], "target_type": "", "status": "MISSING_IN_TARGET"})
-            elif n in tgt and n not in src:
-                rows.append({"column": n, "source_type": "", "target_type": tgt[n], "status": "ADDED_IN_TARGET"})
-            elif src[n] != tgt[n]:
-                rows.append({"column": n, "source_type": src[n], "target_type": tgt[n], "status": "TYPE_MISMATCH"})
+        for n in sorted(set(srcm) | set(tgtm)):
+            if n in srcm and n not in tgtm:
+                rows.append({"column": n, "source_type": srcm[n], "target_type": "", "status": "MISSING_IN_TARGET"})
+            elif n in tgtm and n not in srcm:
+                rows.append({"column": n, "source_type": "", "target_type": tgtm[n], "status": "ADDED_IN_TARGET"})
+            elif _norm_type(srcm[n]) != _norm_type(tgtm[n]):
+                rows.append({"column": n, "source_type": srcm[n], "target_type": tgtm[n], "status": "TYPE_MISMATCH"})
         df = pd.DataFrame(rows, columns=["column", "source_type", "target_type", "status"])
         res.update(
             detail=df,
             metric_label="Columns",
-            metric_src=f"{len(src)}",
-            metric_tgt=f"{len(tgt)}",
+            metric_src=f"{len(srcm)}",
+            metric_tgt=f"{len(tgtm)}",
             verdict="OK" if df.empty else "GAP",
             notes="Schemas are identical." if df.empty else f"{len(df)} schema difference(s) found.",
         )
         return res
 
     if kind == "rowcount":
-        s = int(_f(run_query(warehouse_id, f"SELECT COUNT(*) AS c FROM {q(src_fqn)}")["c"][0]))
-        t = int(_f(run_query(warehouse_id, f"SELECT COUNT(*) AS c FROM {q(tgt_fqn)}")["c"][0]))
+        s = int(_f(run_query(warehouse_id, f"SELECT COUNT(*) AS c FROM {side_ref(src)}")["c"][0]))
+        t = int(_f(run_query(warehouse_id, f"SELECT COUNT(*) AS c FROM {side_ref(tgt)}")["c"][0]))
         diff = s - t
         if s:
             notes = f"Target has {diff:+,} rows vs source ({diff / s * 100:+.1f}%)."
@@ -342,12 +534,12 @@ def execute_test(test, src_fqn, tgt_fqn, src_cols, tgt_cols, warehouse_id, src_b
         return res
 
     if kind == "nulls":
-        def null_rates(fqn):
+        def null_rates(side):
             exprs = ", ".join(f"AVG(CASE WHEN `{c}` IS NULL THEN 1.0 ELSE 0.0 END) AS `{c}`" for c in cols)
-            df = run_query(warehouse_id, f"SELECT {exprs} FROM {q(fqn)}")
+            df = run_query(warehouse_id, f"SELECT {exprs} FROM {side_ref(side)}")
             return df.iloc[0].to_dict()
 
-        s, t = null_rates(src_fqn), null_rates(tgt_fqn)
+        s, t = null_rates(src), null_rates(tgt)
         rows = []
         for c in cols:
             sv, tv = _f(s.get(c)), _f(t.get(c))
@@ -362,12 +554,12 @@ def execute_test(test, src_fqn, tgt_fqn, src_cols, tgt_cols, warehouse_id, src_b
         return res
 
     if kind == "distinct":
-        def distinct_counts(fqn):
+        def distinct_counts(side):
             exprs = ", ".join(f"COUNT(DISTINCT `{c}`) AS `{c}`" for c in cols)
-            df = run_query(warehouse_id, f"SELECT {exprs} FROM {q(fqn)}")
+            df = run_query(warehouse_id, f"SELECT {exprs} FROM {side_ref(side)}")
             return df.iloc[0].to_dict()
 
-        s, t = distinct_counts(src_fqn), distinct_counts(tgt_fqn)
+        s, t = distinct_counts(src), distinct_counts(tgt)
         rows, gap_cols = [], []
         for c in cols:
             sv, tv = int(_f(s.get(c))), int(_f(t.get(c)))
@@ -383,12 +575,12 @@ def execute_test(test, src_fqn, tgt_fqn, src_cols, tgt_cols, warehouse_id, src_b
         return res
 
     if kind == "dupes":
-        def dupes(fqn):
+        def dupes(side):
             exprs = ", ".join(f"(COUNT(*) - COUNT(DISTINCT `{c}`)) AS `{c}`" for c in cols)
-            df = run_query(warehouse_id, f"SELECT {exprs} FROM {q(fqn)}")
+            df = run_query(warehouse_id, f"SELECT {exprs} FROM {side_ref(side)}")
             return df.iloc[0].to_dict()
 
-        s, t = dupes(src_fqn), dupes(tgt_fqn)
+        s, t = dupes(src), dupes(tgt)
         rows = []
         for c in cols:
             rows.append({"column": c, "source_duplicate_rows": int(_f(s.get(c))), "target_duplicate_rows": int(_f(t.get(c)))})
@@ -402,12 +594,12 @@ def execute_test(test, src_fqn, tgt_fqn, src_cols, tgt_cols, warehouse_id, src_b
         return res
 
     if kind == "freshness":
-        def fresh(fqn):
+        def fresh(side):
             exprs = ", ".join(f"MAX(`{c}`) AS `{c}`" for c in cols)
-            df = run_query(warehouse_id, f"SELECT {exprs} FROM {q(fqn)}")
+            df = run_query(warehouse_id, f"SELECT {exprs} FROM {side_ref(side)}")
             return df.iloc[0].to_dict()
 
-        s, t = fresh(src_fqn), fresh(tgt_fqn)
+        s, t = fresh(src), fresh(tgt)
         rows, gap = [], False
         for c in cols:
             sv, tv = s.get(c), t.get(c)
@@ -427,12 +619,12 @@ def execute_test(test, src_fqn, tgt_fqn, src_cols, tgt_cols, warehouse_id, src_b
         return res
 
     if kind == "ranges":
-        def ranges(fqn):
+        def ranges(side):
             exprs = ", ".join(f"MIN(`{c}`) AS `{c}__min`, MAX(`{c}`) AS `{c}__max`" for c in cols)
-            df = run_query(warehouse_id, f"SELECT {exprs} FROM {q(fqn)}")
+            df = run_query(warehouse_id, f"SELECT {exprs} FROM {side_ref(side)}")
             return df.iloc[0].to_dict()
 
-        s, t = ranges(src_fqn), ranges(tgt_fqn)
+        s, t = ranges(src), ranges(tgt)
         rows = []
         for c in cols:
             rows.append({
@@ -496,6 +688,26 @@ def picker(prefix):
         return None
     st.caption(f"Type: {types.get(tbl, 'unknown')}")
     return f"{cat}.{sch}.{tbl}"
+
+
+def side_picker(prefix):
+    """Choose one side of the comparison: a UC table or a staged external dataset."""
+    mode = st.radio("Data source", ["Unity Catalog table", "Staged external data"], key=f"{prefix}_mode", horizontal=True)
+    if mode == "Unity Catalog table":
+        fqn = picker(prefix)
+        if not fqn:
+            return None
+        return {"kind": "uc", "label": fqn, "fqn": fqn}
+    staged = st.session_state.get("staged", {})
+    if not staged:
+        st.info("Upload a file or connect a database in the sidebar first.")
+        return None
+    name = st.selectbox("Staged dataset", sorted(staged), key=f"{prefix}_staged")
+    if not name:
+        return None
+    side = dict(staged[name])
+    side["label"] = name
+    return side
 
 
 def show_backtrace(fqn, bt):
@@ -562,14 +774,14 @@ def backtrace_md(bt):
     return lines
 
 
-def build_report(results, src_fqn, tgt_fqn, src_bt, tgt_bt):
+def build_report(results, src, tgt, src_bt, tgt_bt):
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     gaps = sum(1 for r in results if r["verdict"] == "GAP")
     oks = sum(1 for r in results if r["verdict"] == "OK")
     lines = [
         "# Gap Analysis Report", "",
         f"Generated: {now}", "",
-        "| Side | Table |", "| --- | --- |", f"| Source | `{src_fqn}` |", f"| Target | `{tgt_fqn}` |", "",
+        "| Side | Table |", "| --- | --- |", f"| Source | `{src['label']}` |", f"| Target | `{tgt['label']}` |", "",
         "## Summary", "",
         f"- Gaps found: **{gaps}**", f"- Checks passed: {oks}", f"- Checks run: {len(results)}", "",
         "## Source backtrace", "",
@@ -594,7 +806,7 @@ def build_report(results, src_fqn, tgt_fqn, src_bt, tgt_bt):
 
 def main():
     st.title("🔍 Unity Catalog Gap Analysis")
-    st.caption("Compare two UC tables: pick source and target, backtrace their source notebooks / procedures, run derived tests, and get a gap report. All access uses your own Unity Catalog permissions.")
+    st.caption("Compare two datasets side by side: Unity Catalog tables, uploaded files (CSV / Excel / JSON / Parquet), or tables pulled on the spot from an external database (Databricks SQL, Redshift, PostgreSQL, MySQL). All access uses your own permissions.")
 
     ukey = user_key()
     warehouses = list_warehouses(ukey)
@@ -611,39 +823,144 @@ def main():
         else:
             st.caption("Auth: app service principal (local mode)")
 
+        st.divider()
+        st.header("Bring your own data")
+        st.session_state.setdefault("staged", {})
+
+        with st.expander("📤 Upload a data file"):
+            up = st.file_uploader(
+                "CSV, TSV, TXT, Excel, JSON, or Parquet from your device",
+                type=["csv", "tsv", "txt", "xlsx", "xls", "json", "parquet"],
+                key="up_file",
+            )
+            default_name = _safe_name((up.name or "upload").rsplit(".", 1)[0]) if up else ""
+            name = st.text_input("Dataset name", value=default_name, key="up_name", placeholder="e.g. orders_export")
+            if st.button("Stage uploaded file", use_container_width=True, key="up_stage"):
+                if up is None:
+                    st.error("Choose a file first.")
+                else:
+                    try:
+                        with st.spinner("Reading and staging file..."):
+                            df = read_uploaded_file(up)
+                            side = stage_dataframe(df, name or default_name or "upload")
+                        st.session_state["staged"][side["label"]] = side
+                        st.success(f"Staged '{side['label']}': {side['n_rows']:,} rows, {len(side['cols'])} columns.")
+                    except Exception as e:
+                        st.error(f"Could not stage file: {e}")
+
+        with st.expander("🔌 Connect an external database"):
+            db_label = st.selectbox("Database type", list(DB_TYPES), key="db_type")
+            dinfo = DB_TYPES[db_label]
+            with st.form("db_form"):
+                host = st.text_input("Host", placeholder="e.g. my-cluster.xxxxx.us-east-1.redshift.amazonaws.com")
+                if dinfo["dbtype"] == "databricks":
+                    http_path = st.text_input("HTTP path", placeholder="/sql/1.0/warehouses/<id>")
+                    token = st.text_input("Personal access token", type="password")
+                    port = database = user = password = ""
+                else:
+                    port = st.text_input("Port", value=dinfo["port"])
+                    database = st.text_input("Database")
+                    user = st.text_input("User")
+                    password = st.text_input("Password", type="password")
+                    http_path = token = ""
+                submitted = st.form_submit_button("Connect", use_container_width=True)
+            if submitted:
+                dbcfg = {
+                    "dbtype": dinfo["dbtype"], "host": host.strip(), "port": port.strip(),
+                    "database": database.strip(), "user": user.strip(), "password": password,
+                    "http_path": http_path.strip(), "token": token,
+                }
+                try:
+                    tables = list_db_tables(dbcfg)
+                    dbcfg["tables"] = tables
+                    st.session_state["dbconn"] = dbcfg
+                    st.success("Connected.")
+                except Exception as e:
+                    st.session_state.pop("dbconn", None)
+                    st.error(f"Connection failed: {e}")
+
+            conn = st.session_state.get("dbconn")
+            if conn:
+                st.caption(f"🔗 {conn['host']}")
+                if st.button("Disconnect", key="db_disconnect"):
+                    st.session_state.pop("dbconn", None)
+                    st.rerun()
+                if conn["dbtype"] == "databricks":
+                    raw = st.text_input("Table (catalog.schema.table)", key="db_fqn", placeholder="catalog.schema.table")
+                    if st.button("Load table into staging", key="db_load", use_container_width=True):
+                        try:
+                            parts = [p.strip().strip("`") for p in raw.split(".")]
+                            if len(parts) != 3 or not all(parts):
+                                raise ValueError("Enter the table as catalog.schema.table")
+                            ident = ".".join(f"`{p}`" for p in parts)
+                            df = fetch_db_table(conn, ident)
+                            side = stage_dataframe(df, f"db_{parts[1]}_{parts[2]}")
+                            st.session_state["staged"][side["label"]] = side
+                            st.success(f"Staged '{side['label']}': {side['n_rows']:,} rows.")
+                        except Exception as e:
+                            st.error(f"Could not load table: {e}")
+                else:
+                    options = [f"{s}.{t}" for s, t in conn.get("tables", [])]
+                    pick = st.selectbox("Table", options or ["— none found —"], key="db_table")
+                    if options and pick and st.button("Load table into staging", key="db_load", use_container_width=True):
+                        schema, table = pick.split(".", 1)
+                        try:
+                            ident = quote_db_ident(conn, schema, table)
+                            df = fetch_db_table(conn, ident)
+                            side = stage_dataframe(df, f"db_{schema}_{table}")
+                            st.session_state["staged"][side["label"]] = side
+                            st.success(f"Staged '{side['label']}': {side['n_rows']:,} rows.")
+                        except Exception as e:
+                            st.error(f"Could not load table: {e}")
+
+        staged = st.session_state.get("staged", {})
+        if staged:
+            st.caption(f"Staged datasets ({len(staged)}) — pick them as either side of the comparison:")
+            for nm in sorted(staged):
+                sd = staged[nm]
+                r1, r2 = st.columns([4, 1])
+                r1.caption(f"{nm} · {sd['n_rows']:,} rows × {len(sd['cols'])} cols")
+                if r2.button("✖", key=f"rm_{nm}", help="Remove this staged dataset and delete its file"):
+                    try:
+                        get_ws().files.delete(sd["path"])
+                    except Exception:
+                        pass
+                    st.session_state["staged"].pop(nm, None)
+                    st.rerun()
+
     c1, c2 = st.columns(2)
     with c1:
-        st.subheader("Source table")
-        src_fqn = picker("src")
+        st.subheader("Source")
+        src = side_picker("src")
     with c2:
-        st.subheader("Target table")
-        tgt_fqn = picker("tgt")
+        st.subheader("Target")
+        tgt = side_picker("tgt")
 
     st.divider()
-    if not (src_fqn and tgt_fqn):
-        st.info("Select a catalog, schema, and table on both sides, then hit Compare.")
+    if not (src and tgt):
+        st.info("Pick two sides to compare (UC tables, staged uploads, or external-DB snapshots), then hit Compare.")
         return
-    if src_fqn == tgt_fqn:
+    if src["kind"] == "uc" and tgt["kind"] == "uc" and src["fqn"] == tgt["fqn"]:
         st.warning("Source and target are the same table — pick two different tables to compare.")
         return
 
     if st.button("Compare", type="primary", use_container_width=True):
-        with st.spinner("Backtracing lineage and deriving test cases..."):
+        with st.spinner("Reading schemas and deriving test cases..."):
             try:
-                src_cols = table_columns(src_fqn)
+                src_cols = table_columns(src["fqn"]) if src["kind"] == "uc" else src["cols"]
             except Exception as e:
-                st.error(f"Cannot read {src_fqn}: {e}")
+                st.error(f"Cannot read source {src['label']}: {e}")
                 return
             try:
-                tgt_cols = table_columns(tgt_fqn)
+                tgt_cols = table_columns(tgt["fqn"]) if tgt["kind"] == "uc" else tgt["cols"]
             except Exception as e:
-                st.error(f"Cannot read {tgt_fqn}: {e}")
+                st.error(f"Cannot read target {tgt['label']}: {e}")
                 return
-            src_bt = backtrace(src_fqn, warehouse_id)
-            tgt_bt = backtrace(tgt_fqn, warehouse_id)
+            src_bt = backtrace(src["fqn"], warehouse_id) if src["kind"] == "uc" else empty_bt()
+            tgt_bt = backtrace(tgt["fqn"], warehouse_id) if tgt["kind"] == "uc" else empty_bt()
             tests = derive_tests(src_cols, tgt_cols, src_bt, tgt_bt)
             st.session_state["analysis"] = {
-                "src_fqn": src_fqn, "tgt_fqn": tgt_fqn,
+                "src": src, "tgt": tgt,
                 "src_cols": src_cols, "tgt_cols": tgt_cols,
                 "src_bt": src_bt, "tgt_bt": tgt_bt,
                 "tests": tests,
@@ -657,9 +974,9 @@ def main():
     st.subheader("Backtrace: source notebooks & procedures")
     b1, b2 = st.columns(2)
     with b1:
-        show_backtrace(a["src_fqn"], a["src_bt"])
+        show_backtrace(a["src"]["label"], a["src_bt"])
     with b2:
-        show_backtrace(a["tgt_fqn"], a["tgt_bt"])
+        show_backtrace(a["tgt"]["label"], a["tgt_bt"])
 
     st.subheader("Derived test cases")
     df = pd.DataFrame([
@@ -678,7 +995,7 @@ def main():
             for i, name in enumerate(sel["Test"]):
                 try:
                     results.append(execute_test(
-                        by_name[name], a["src_fqn"], a["tgt_fqn"],
+                        by_name[name], a["src"], a["tgt"],
                         a["src_cols"], a["tgt_cols"], warehouse_id,
                         a["src_bt"], a["tgt_bt"],
                     ))
@@ -693,7 +1010,7 @@ def main():
     st.divider()
     st.subheader("Gap analysis report")
     render_results(st.session_state["results"])
-    report = build_report(st.session_state["results"], a["src_fqn"], a["tgt_fqn"], a["src_bt"], a["tgt_bt"])
+    report = build_report(st.session_state["results"], a["src"], a["tgt"], a["src_bt"], a["tgt_bt"])
     fname = f"gap_analysis_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}.md"
     st.download_button("Download report (Markdown)", report, file_name=fname, mime="text/markdown")
 
