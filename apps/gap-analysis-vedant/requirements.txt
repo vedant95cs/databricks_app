@@ -1,0 +1,5 @@
+streamlit>=1.38
+databricks-sdk
+databricks-sql-connector
+pandas
+tabulate
